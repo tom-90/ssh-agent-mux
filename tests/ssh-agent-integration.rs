@@ -85,3 +85,26 @@ fn mux_with_three_agents() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn mux_accepts_repeated_same_uid_connections() -> TestResult {
+    let openssh_agent = make_openssh_agent_with_keys()?;
+    let mux_agent = SshAgentInstance::new_mux(
+        &format!(
+            r##"agent_sock_paths = ["{}"]"##,
+            openssh_agent.sock_path.display()
+        ),
+        None::<OsString>,
+    )?;
+
+    // Peer credential checks must let our own UID through on every connection,
+    // including after a client that disconnects without sending anything
+    for _ in 0..3 {
+        drop(std::os::unix::net::UnixStream::connect(
+            &mux_agent.sock_path,
+        )?);
+        assert_all_keys_in_agent(&mux_agent)?;
+    }
+
+    Ok(())
+}

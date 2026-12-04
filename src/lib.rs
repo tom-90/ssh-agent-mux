@@ -245,6 +245,8 @@ impl Agent<SelfDeletingUnixListener> for MuxAgent {
 struct SelfDeletingUnixListener {
     path: PathBuf,
     listener: UnixListener,
+    /// Effective UID of this process; connections from any other UID are refused
+    euid: u32,
 }
 
 impl SelfDeletingUnixListener {
@@ -253,7 +255,14 @@ impl SelfDeletingUnixListener {
         if std::fs::remove_file(&path).is_ok() {
             log::debug!("Deleted existing socket {}", path.display());
         }
-        UnixListener::bind(&path).map(|listener| Self { path, listener })
+        // The peer credentials of a socketpair are the creating process's own (see
+        // unix(7), SO_PEERCRED), which gives our effective UID without a libc dependency.
+        let euid = tokio::net::UnixStream::pair()?.0.peer_cred()?.uid();
+        UnixListener::bind(&path).map(|listener| Self {
+            path,
+            listener,
+            euid,
+        })
     }
 }
 
@@ -268,9 +277,22 @@ impl Drop for SelfDeletingUnixListener {
 impl ListeningSocket for SelfDeletingUnixListener {
     type Stream = tokio::net::UnixStream;
 
+    /// Like OpenSSH's ssh-agent, only accept clients running as our own effective UID.
+    /// Rejected connections are dropped and accepting continues, because an error
+    /// returned from here would stop the listener.
     async fn accept(&mut self) -> std::io::Result<Self::Stream> {
-        UnixListener::accept(&self.listener)
-            .await
-            .map(|(s, _addr)| s)
+        loop {
+            let (stream, _addr) = UnixListener::accept(&self.listener).await?;
+            match stream.peer_cred() {
+                Ok(cred) if cred.uid() == self.euid => return Ok(stream),
+                Ok(cred) => log::warn!(
+                    "Refusing connection from UID {} (pid {:?}); only UID {} is allowed",
+                    cred.uid(),
+                    cred.pid(),
+                    self.euid
+                ),
+                Err(e) => log::warn!("Refusing connection with unknown peer credentials: {e}"),
+            }
+        }
     }
 }
