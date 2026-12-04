@@ -32,22 +32,22 @@ impl Session for MuxAgent {
 
     async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
         let fingerprint = request.pubkey.fingerprint(Default::default());
-        log::trace!("incoming: sign({})", &fingerprint);
+        log::trace!("incoming: sign({})", fingerprint);
 
         if let Some(agent_sock_path) = self.get_agent_sock_for_pubkey(&request.pubkey).await? {
             log::info!(
                 "Requesting signature with key {} from upstream agent <{}>",
-                &fingerprint,
+                fingerprint,
                 agent_sock_path.display()
             );
 
             let mut client = self.connect_upstream_agent(agent_sock_path)?;
             client.sign(request).await
         } else {
-            log::error!("No upstream agent found for public key {}", &fingerprint);
+            log::error!("No upstream agent found for public key {}", fingerprint);
             log::trace!("Known keys:\n{:#?}", self.known_keys);
             Err(AgentError::Other(
-                format!("No agent found for public key: {}", &fingerprint).into(),
+                format!("No agent found for public key: {}", fingerprint).into(),
             ))
         }
     }
@@ -121,7 +121,7 @@ impl MuxAgent {
             socket_paths.len(),
             listen_sock.display()
         );
-        log::debug!("Upstream agent sockets: {:?}", &socket_paths);
+        log::debug!("Upstream agent sockets: {:?}", socket_paths);
 
         let listen_sock = match SelfDeletingUnixListener::bind(listen_sock) {
             Ok(s) => s,

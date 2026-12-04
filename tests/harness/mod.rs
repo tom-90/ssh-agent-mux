@@ -75,7 +75,7 @@ impl SshAgentInstance {
             if agent_start_time.elapsed() >= AGENT_TIMEOUT {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("Couldn't start agent: {:#?}", &handle),
+                    format!("Couldn't start agent: {:#?}", handle),
                 ));
             }
         }
@@ -137,7 +137,7 @@ impl SshAgentInstance {
                 println!(
                     "\nPublic keys in agent ({}):\n{:#?}",
                     self.sock_path.display(),
-                    &lines
+                    lines
                 );
                 Ok(lines)
             }
