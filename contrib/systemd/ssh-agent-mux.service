@@ -45,15 +45,18 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 UMask=0077
-# In a user unit, the options below need unprivileged user namespaces, which some
-# distributions restrict. If the service fails to start with status 226/NAMESPACE, remove
-# them. Connecting to an agent socket under a read-only $HOME still works; if you configure
-# a log file outside $XDG_RUNTIME_DIR, add its directory to ReadWritePaths=.
-PrivateNetwork=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=%t
+# Further sandboxing, off by default. In a user unit these options need unprivileged user
+# namespaces, which some distributions restrict (e.g. Ubuntu via AppArmor). Where they only
+# partly work, the service can start normally but fail to connect to upstream agent sockets
+# under $HOME ("Permission denied"), or log "PrivateNetwork=yes is configured, but ...
+# proceeding without". Enable them only if, after a fresh login, `ssh-add -L` still lists
+# the keys of every upstream agent. If you configure a log file outside $XDG_RUNTIME_DIR,
+# add its directory to ReadWritePaths=.
+#PrivateNetwork=yes
+#PrivateTmp=yes
+#ProtectSystem=strict
+#ProtectHome=read-only
+#ReadWritePaths=%t
 
 [Install]
 WantedBy=default.target
