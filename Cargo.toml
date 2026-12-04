@@ -39,7 +39,7 @@ default-features = false
 
 [dependencies.tokio]
 version = "1.49.0"
-features = ["rt", "macros", "signal", "sync"]
+features = ["rt", "macros", "signal", "sync", "time"]
 
 [dev-dependencies]
 duct = "1.1.1"

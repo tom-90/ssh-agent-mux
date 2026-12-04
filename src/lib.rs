@@ -1,10 +1,11 @@
 use std::{
     collections::{hash_map::Entry, HashMap},
     future::Future,
-    os::unix::{fs::FileTypeExt, net::UnixStream},
+    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
+    time::Duration,
 };
 
 use ssh_agent_lib::{
@@ -14,13 +15,20 @@ use ssh_agent_lib::{
     proto::{extension::QueryResponse, Extension, Identity, ProtoError, SignRequest},
     ssh_key::{public::KeyData as PubKeyData, Signature},
 };
-use tokio::{net::UnixListener, sync::Mutex};
+use tokio::{
+    net::{UnixListener, UnixStream},
+    sync::Mutex,
+};
 
 type KnownPubKeysMap = HashMap<PubKeyData, PathBuf>;
 type KnownPubKeys = Arc<Mutex<KnownPubKeysMap>>;
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const SESSION_BIND: &str = "session-bind@openssh.com";
+
+/// How long to wait for an upstream agent to connect and answer a request that needs no user
+/// interaction (listing keys, session-bind), so that one hung agent can't stall every client
+const UPSTREAM_QUICK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Only the `request_identities`, `sign`, and `extension` commands are implemented. For
 /// `extension`, only the `session-bind@openssh.com` and `query` extensions are supported.
@@ -146,7 +154,7 @@ impl MuxSession {
         loop {
             let upstream = self.upstreams.entry(sock_path.to_path_buf()).or_default();
             if upstream.conn.is_none() {
-                let mut conn = connect_upstream_agent(sock_path)?;
+                let mut conn = connect_upstream_agent(sock_path).await?;
                 replay_binds(
                     &mut conn,
                     &self.binds,
@@ -180,6 +188,33 @@ impl MuxSession {
         }
     }
 
+    /// Like [`Self::call_upstream`], but give up after [`UPSTREAM_QUICK_TIMEOUT`]. For requests
+    /// an agent should answer at once; never for `sign`, which may wait for user confirmation.
+    async fn call_upstream_quick<T>(
+        &mut self,
+        sock_path: &Path,
+        op: impl for<'a> FnMut(&'a mut Box<dyn Session>) -> BoxFuture<'a, Result<T, AgentError>> + Send,
+    ) -> Result<T, AgentError> {
+        match tokio::time::timeout(UPSTREAM_QUICK_TIMEOUT, self.call_upstream(sock_path, op)).await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                // A late reply would be taken as the answer to the next request, so the
+                // connection can't be reused
+                if let Some(upstream) = self.upstreams.get_mut(sock_path) {
+                    upstream.conn = None;
+                }
+                Err(AgentError::IO(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "no response from upstream agent within {} seconds",
+                        UPSTREAM_QUICK_TIMEOUT.as_secs()
+                    ),
+                )))
+            }
+        }
+    }
+
     async fn session_bind(&mut self, request: Extension) -> Result<Option<Extension>, AgentError> {
         let bind_index = self.binds.len();
         let mut session_bind_succeeded = false;
@@ -189,7 +224,7 @@ impl MuxSession {
             // that don't support the extension (but the default is Failure if there are no
             // successful upstream responses)
             let accepted = match self
-                .call_upstream(sock_path, |conn| conn.extension(request.clone()))
+                .call_upstream_quick(sock_path, |conn| conn.extension(request.clone()))
                 .await
             {
                 // Any agent succeeding is an overall success
@@ -256,14 +291,14 @@ impl MuxSession {
         let socket_paths = Arc::clone(&self.agent.socket_paths);
         for sock_path in socket_paths.iter() {
             let agent_identities = match self
-                .call_upstream(sock_path, |conn| conn.request_identities())
+                .call_upstream_quick(sock_path, |conn| conn.request_identities())
                 .await
             {
                 Ok(ids) => ids,
                 Err(e) => {
                     // A missing socket, or a reachable-but-misbehaving upstream (e.g. one
-                    // mid-restart, or one with a partial agent-protocol implementation), must
-                    // not take down every other agent's keys. Skip it.
+                    // mid-restart, a hung one, or one with a partial agent-protocol
+                    // implementation), must not take down every other agent's keys. Skip it.
                     log::warn!(
                         "Ignoring upstream agent that failed to list identities <{}>: {}",
                         sock_path.display(),
@@ -366,24 +401,18 @@ async fn replay_binds(
     Ok(())
 }
 
-fn connect_upstream_agent(sock_path: impl AsRef<Path>) -> Result<Box<dyn Session>, AgentError> {
+async fn connect_upstream_agent(
+    sock_path: impl AsRef<Path>,
+) -> Result<Box<dyn Session>, AgentError> {
     let sock_path = sock_path.as_ref();
-    let stream = UnixStream::connect(sock_path)?;
-    let client = client::connect(stream.into()).map_err(|e| {
-        AgentError::Other(
-            format!(
-                "Failed to connect to agent at {}: {}",
-                sock_path.display(),
-                e
-            )
-            .into(),
-        )
-    })?;
+    // Connect asynchronously: a blocking connect to an agent whose backlog is full would
+    // stall the whole (single-threaded) mux
+    let stream = UnixStream::connect(sock_path).await?;
     log::trace!(
         "Connected to upstream agent on socket: {}",
         sock_path.display()
     );
-    Ok(client)
+    Ok(Box::new(client::Client::new(stream)))
 }
 
 impl Agent<SelfDeletingUnixListener> for MuxAgent {

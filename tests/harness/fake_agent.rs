@@ -55,6 +55,8 @@ struct Shared {
     connections: Arc<Mutex<Vec<Vec<Event>>>>,
     identity: KeyData,
     reject_binds: Arc<AtomicBool>,
+    /// Never answer list or extension requests, like a frozen agent
+    hang: Arc<AtomicBool>,
     sign_permits: Arc<Semaphore>,
 }
 
@@ -79,6 +81,7 @@ impl FakeAgent {
                 connections: Default::default(),
                 identity,
                 reject_binds: Default::default(),
+                hang: Default::default(),
                 sign_permits: Arc::new(Semaphore::new(0)),
             },
             shutdown: None,
@@ -129,6 +132,11 @@ impl FakeAgent {
         self.listen()
     }
 
+    /// Stop (or resume) answering list and extension requests
+    pub fn set_hang(&self, hang: bool) {
+        self.shared.hang.store(hang, Ordering::SeqCst);
+    }
+
     /// Let one blocked sign request (see [`BLOCKING_SIGN_PREFIX`]) complete
     pub fn release_sign(&self) {
         self.shared.sign_permits.add_permits(1);
@@ -175,12 +183,19 @@ impl FakeSession {
     fn record(&self, event: Event) {
         self.shared.connections.lock().unwrap()[self.id].push(event);
     }
+
+    async fn maybe_hang(&self) {
+        if self.shared.hang.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 #[ssh_agent_lib::async_trait]
 impl Session for FakeSession {
     async fn request_identities(&mut self) -> Result<Vec<Identity>, AgentError> {
         self.record(Event::RequestIdentities);
+        self.maybe_hang().await;
         Ok(vec![Identity {
             pubkey: self.shared.identity.clone(),
             comment: "fake-agent".into(),
@@ -192,6 +207,7 @@ impl Session for FakeSession {
             name: extension.name.clone(),
             details: extension.details.clone().into_bytes(),
         });
+        self.maybe_hang().await;
         if extension.name == "session-bind@openssh.com"
             && !self.shared.reject_binds.load(Ordering::SeqCst)
         {

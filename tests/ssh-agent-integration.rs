@@ -11,7 +11,7 @@ use harness::{
 use ssh_agent_lib::{
     error::AgentError,
     proto::{Extension, SignRequest},
-    ssh_key::public::KeyData,
+    ssh_key::{public::KeyData, PublicKey},
 };
 
 mod harness;
@@ -377,6 +377,67 @@ async fn mux_slow_upstream_sign_does_not_stall_other_sessions() -> TestResult {
 
     upstream.release_sign();
     blocked_sign.await??;
+
+    Ok(())
+}
+
+/// Upper bound for a request that has to wait out the mux's 2 second upstream timeout
+const TIMED_OUT_REQUEST_MAX: Duration = Duration::from_millis(3500);
+
+#[tokio::test]
+async fn mux_skips_hung_upstream_when_binding_and_listing() -> TestResult {
+    let hung = FakeAgent::start(keys::TEST_KEY_ED25519_PUB)?;
+    hung.set_hang(true);
+    let healthy = FakeAgent::start(keys::TEST_KEY_ECDSA_PUB)?;
+    let mux_agent = SshAgentInstance::new_mux(
+        &format!(
+            r##"agent_sock_paths = ["{}", "{}"]"##,
+            hung.sock_path.display(),
+            healthy.sock_path.display()
+        ),
+        None::<OsString>,
+    )?;
+    let mut client = fake_agent::connect(&mux_agent.sock_path).await?;
+
+    let started = Instant::now();
+    assert_eq!(client.extension(session_bind(b"A")).await?, None);
+    assert!(started.elapsed() < TIMED_OUT_REQUEST_MAX);
+
+    let started = Instant::now();
+    let identities = client.request_identities().await?;
+    assert!(started.elapsed() < TIMED_OUT_REQUEST_MAX);
+    let healthy_key = PublicKey::from_openssh(keys::TEST_KEY_ECDSA_PUB)?;
+    assert_eq!(identities.len(), 1);
+    assert_eq!(&identities[0].pubkey, healthy_key.key_data());
+
+    client
+        .sign(sign_request(healthy_key.key_data(), b"A"))
+        .await?;
+    assert_eq!(
+        healthy.connections(),
+        [vec![
+            Event::session_bind(b"A"),
+            Event::RequestIdentities,
+            Event::sign(b"A")
+        ]]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mux_does_not_time_out_slow_sign() -> TestResult {
+    let upstream = FakeAgent::start(keys::TEST_KEY_ED25519_PUB)?;
+    let mux_agent = mux_for(&upstream)?;
+    let mut client = fake_agent::connect(&mux_agent.sock_path).await?;
+    let pubkey = client.request_identities().await?.remove(0).pubkey;
+
+    // Like a user taking longer than the list timeout to approve the key
+    let sign = tokio::spawn(async move { client.sign(sign_request(&pubkey, b"block A")).await });
+    tokio::time::sleep(TIMED_OUT_REQUEST_MAX).await;
+    assert!(!sign.is_finished());
+    upstream.release_sign();
+    sign.await??;
 
     Ok(())
 }
