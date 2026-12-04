@@ -108,3 +108,60 @@ fn mux_accepts_repeated_same_uid_connections() -> TestResult {
 
     Ok(())
 }
+
+/// Start the mux with `listen_path` and return its combined output, failing if it
+/// is still running after a few seconds (i.e. it bound the socket successfully)
+fn run_mux_expecting_failure(
+    listen_path: &std::path::Path,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let config = tempfile::NamedTempFile::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let handle = duct::cmd!(
+        harness::CRATE_MAIN_BIN,
+        "--config",
+        config.path(),
+        "--listen",
+        listen_path
+    )
+    .unchecked()
+    .stderr_to_stdout()
+    .stdout_capture()
+    .start()?;
+    let start = std::time::Instant::now();
+    while handle.try_wait()?.is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(5) {
+            handle.kill()?;
+            return Err("mux kept running instead of refusing the listen path".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let output = handle.wait()?;
+    assert!(!output.status.success());
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[test]
+fn mux_refuses_to_replace_non_socket_listen_path() -> TestResult {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+
+    // A regular file at the listen path must survive untouched
+    let file_path = dir.path().join("not-a-socket");
+    std::fs::write(&file_path, "precious")?;
+    let output = run_mux_expecting_failure(&file_path)?;
+    println!("{output}");
+    assert!(output.contains(&file_path.display().to_string()));
+    assert!(output.contains("not a socket"));
+    assert_eq!(std::fs::read_to_string(&file_path)?, "precious");
+
+    // So must a symlink (and the file it points to)
+    let link_path = dir.path().join("link");
+    std::os::unix::fs::symlink(&file_path, &link_path)?;
+    let output = run_mux_expecting_failure(&link_path)?;
+    println!("{output}");
+    assert!(output.contains("not a socket"));
+    assert!(std::fs::symlink_metadata(&link_path)?
+        .file_type()
+        .is_symlink());
+    assert_eq!(std::fs::read_to_string(&file_path)?, "precious");
+
+    Ok(())
+}

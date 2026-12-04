@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    os::unix::net::UnixStream,
+    os::unix::{fs::FileTypeExt, net::UnixStream},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -252,8 +252,24 @@ struct SelfDeletingUnixListener {
 impl SelfDeletingUnixListener {
     fn bind(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        if std::fs::remove_file(&path).is_ok() {
-            log::debug!("Deleted existing socket {}", path.display());
+        // Only ever replace a stale socket; never delete a regular file, directory or
+        // symlink that happens to be at the listen path
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_socket() => {
+                std::fs::remove_file(&path)?;
+                log::debug!("Deleted existing socket {}", path.display());
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{} already exists and is not a socket; refusing to replace it",
+                        path.display()
+                    ),
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         // The peer credentials of a socketpair are the creating process's own (see
         // unix(7), SO_PEERCRED), which gives our effective UID without a libc dependency.
