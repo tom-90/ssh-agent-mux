@@ -61,6 +61,8 @@ OR
 $ systemctl --user enable --now ssh-agent-mux.service
 ```
 
+Alternatively, [`contrib/systemd/ssh-agent-mux.service`](contrib/systemd/ssh-agent-mux.service) is an example unit to install by hand. It sandboxes the agent, listens in `$XDG_RUNTIME_DIR`, and sets `SSH_AUTH_SOCK` for the whole user session, including desktop applications.
+
 ### macOS
 ```console
 $ ssh-agent-mux --install-service

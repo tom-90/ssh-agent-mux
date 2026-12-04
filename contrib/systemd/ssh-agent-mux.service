@@ -1,0 +1,59 @@
+# Example systemd user unit for ssh-agent-mux, with sandboxing. An alternative to
+# `ssh-agent-mux --install-service`; use one or the other.
+#
+# Install:
+#   cp ssh-agent-mux.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ssh-agent-mux.service
+#
+# Upstream agent sockets are read from the configuration file
+# (~/.config/ssh-agent-mux/ssh-agent-mux.toml, `agent_sock_paths`); alternatively, append
+# them to ExecStart as arguments. In this file, %t is $XDG_RUNTIME_DIR (e.g. /run/user/1000)
+# and %h is your home directory.
+
+[Unit]
+Description=SSH agent multiplexer
+Documentation=https://github.com/overhacked/ssh-agent-mux
+# If an upstream agent is started by a systemd user unit that sets SSH_AUTH_SOCK itself,
+# add that unit (often a .socket unit) to both lines below, so the mux sets SSH_AUTH_SOCK
+# after it does:
+#Wants=example-agent.socket
+#After=example-agent.socket
+# Set SSH_AUTH_SOCK before the graphical session starts, so desktop apps inherit it
+Before=graphical-session-pre.target
+
+[Service]
+# Adjust the binary path if you installed it elsewhere. The listen socket lives in
+# $XDG_RUNTIME_DIR: private to you, in memory, and cleared at logout.
+ExecStart=%h/.local/bin/ssh-agent-mux --listen %t/ssh-agent-mux.sock --log-level info
+Restart=on-failure
+
+# Point the whole user session at the mux, including apps started from the desktop (which
+# don't read your shell's rc files). Programs started before this keep their old value.
+ExecStartPost=+systemctl --user set-environment SSH_AUTH_SOCK=%t/ssh-agent-mux.sock
+ExecStopPost=+systemctl --user unset-environment SSH_AUTH_SOCK
+# Or, instead, fall back to one of the upstream agents when the mux stops:
+#ExecStopPost=+systemctl --user set-environment SSH_AUTH_SOCK=/path/to/upstream/agent.sock
+
+# Sandboxing: the mux only connects to the upstream agents' Unix sockets and creates its own.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+# In a user unit, the options below need unprivileged user namespaces, which some
+# distributions restrict. If the service fails to start with status 226/NAMESPACE, remove
+# them. Connecting to an agent socket under a read-only $HOME still works; if you configure
+# a log file outside $XDG_RUNTIME_DIR, add its directory to ReadWritePaths=.
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%t
+
+[Install]
+WantedBy=default.target
