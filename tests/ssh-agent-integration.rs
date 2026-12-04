@@ -441,3 +441,25 @@ async fn mux_does_not_time_out_slow_sign() -> TestResult {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn mux_logs_which_process_requested_a_signature() -> TestResult {
+    let upstream = FakeAgent::start(keys::TEST_KEY_ED25519_PUB)?;
+    let mut mux_agent = mux_for(&upstream)?;
+    let mut client = fake_agent::connect(&mux_agent.sock_path).await?;
+    let pubkey = client.request_identities().await?.remove(0).pubkey;
+    client.sign(sign_request(&pubkey, b"A")).await?;
+    drop(client);
+
+    // The client is this test process
+    let log = mux_agent.stop()?;
+    let expected = format!(
+        "Sign request for {} from pid {} ({}, parent ",
+        pubkey.fingerprint(Default::default()),
+        std::process::id(),
+        std::env::current_exe()?.display()
+    );
+    assert!(log.contains(&expected), "{expected:?} not in log:\n{log}");
+
+    Ok(())
+}

@@ -41,7 +41,11 @@ impl Session for MuxSession {
 
     async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
         let fingerprint = request.pubkey.fingerprint(Default::default());
-        log::trace!("incoming: sign({})", fingerprint);
+        log::info!(
+            "Sign request for {} from {}",
+            fingerprint,
+            describe_process(self.client_pid)
+        );
 
         if let Some(agent_sock_path) = self.get_agent_sock_for_pubkey(&request.pubkey).await? {
             log::info!(
@@ -127,6 +131,8 @@ impl MuxAgent {
 /// requests that follow them all travel over the same connection to each upstream agent.
 struct MuxSession {
     agent: MuxAgent,
+    /// PID of the process that connected, for logging
+    client_pid: Option<i32>,
     /// At most one connection per upstream socket, opened on first use
     upstreams: HashMap<PathBuf, Upstream>,
     /// `session-bind@openssh.com` requests forwarded so far, in order, for replay on reconnect
@@ -401,6 +407,33 @@ async fn replay_binds(
     Ok(())
 }
 
+/// Describe a client process for the log, e.g. `pid 1234 (/usr/bin/ssh, parent 1200
+/// /usr/bin/git)`. The process that signs is usually ssh or ssh-keygen, so its parent tells
+/// more about who wanted the signature. Best effort: the details come from /proc (Linux).
+fn describe_process(pid: Option<i32>) -> String {
+    let Some(pid) = pid else {
+        return "an unknown process".into();
+    };
+    let exe = |pid: i32| {
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "unknown executable".into())
+    };
+    let parent = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("PPid:"))
+                .and_then(|ppid| ppid.trim().parse::<i32>().ok())
+        })
+        .filter(|&ppid| ppid > 0);
+    match parent {
+        Some(ppid) => format!("pid {pid} ({}, parent {ppid} {})", exe(pid), exe(ppid)),
+        None => format!("pid {pid} ({})", exe(pid)),
+    }
+}
+
 async fn connect_upstream_agent(
     sock_path: impl AsRef<Path>,
 ) -> Result<Box<dyn Session>, AgentError> {
@@ -419,11 +452,12 @@ impl Agent<SelfDeletingUnixListener> for MuxAgent {
     #[doc = "Create new session object when a new socket is accepted."]
     fn new_session(
         &mut self,
-        _socket: &<SelfDeletingUnixListener as ListeningSocket>::Stream,
+        socket: &<SelfDeletingUnixListener as ListeningSocket>::Stream,
     ) -> impl Session {
         // Upstream connections belong to the session and close when the client disconnects
         MuxSession {
             agent: self.clone(),
+            client_pid: socket.peer_cred().ok().and_then(|cred| cred.pid()),
             upstreams: HashMap::new(),
             binds: Vec::new(),
         }

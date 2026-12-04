@@ -207,14 +207,20 @@ impl SshAgentInstance {
     }
 }
 
+impl SshAgentInstance {
+    /// Stop the agent (if still running) and return everything it printed
+    pub fn stop(&mut self) -> io::Result<String> {
+        if self.handle.try_wait()?.is_none() {
+            self.handle.send_signal(SIGTERM)?;
+        }
+        let output = self.handle.wait()?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
 impl Drop for SshAgentInstance {
     fn drop(&mut self) {
-        self.handle.send_signal(SIGTERM).expect("SIGTERM failed");
-        let output = self.handle.wait().unwrap();
-        println!(
-            "\nAgent output ({}):\n{}",
-            self.sock_path.display(),
-            String::from_utf8_lossy(&output.stdout)
-        );
+        let output = self.stop().expect("stopping agent failed");
+        println!("\nAgent output ({}):\n{}", self.sock_path.display(), output);
     }
 }
