@@ -1,7 +1,9 @@
 use std::{
     collections::{hash_map::Entry, HashMap},
+    future::Future,
     os::unix::{fs::FileTypeExt, net::UnixStream},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
 };
 
@@ -9,25 +11,24 @@ use ssh_agent_lib::{
     agent::{self, Agent, ListeningSocket, Session},
     client,
     error::AgentError,
-    proto::{extension::QueryResponse, Extension, Identity, SignRequest},
+    proto::{extension::QueryResponse, Extension, Identity, ProtoError, SignRequest},
     ssh_key::{public::KeyData as PubKeyData, Signature},
 };
-use tokio::{
-    net::UnixListener,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::{net::UnixListener, sync::Mutex};
 
 type KnownPubKeysMap = HashMap<PubKeyData, PathBuf>;
 type KnownPubKeys = Arc<Mutex<KnownPubKeysMap>>;
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+const SESSION_BIND: &str = "session-bind@openssh.com";
 
 /// Only the `request_identities`, `sign`, and `extension` commands are implemented. For
 /// `extension`, only the `session-bind@openssh.com` and `query` extensions are supported.
 #[ssh_agent_lib::async_trait]
-impl Session for MuxAgent {
+impl Session for MuxSession {
     async fn request_identities(&mut self) -> Result<Vec<Identity>, AgentError> {
         log::trace!("incoming: request_identities");
-        let mut known_keys = self.known_keys.clone().lock_owned().await;
-        self.refresh_identities(&mut known_keys).await
+        self.refresh_identities().await
     }
 
     async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
@@ -41,11 +42,13 @@ impl Session for MuxAgent {
                 agent_sock_path.display()
             );
 
-            let mut client = self.connect_upstream_agent(agent_sock_path)?;
-            client.sign(request).await
+            // No lock is held here: the upstream agent may wait a long time for the user to
+            // confirm, and other sessions must not stall meanwhile
+            self.call_upstream(&agent_sock_path, |conn| conn.sign(request.clone()))
+                .await
         } else {
             log::error!("No upstream agent found for public key {}", fingerprint);
-            log::trace!("Known keys:\n{:#?}", self.known_keys);
+            log::trace!("Known keys:\n{:#?}", self.agent.known_keys);
             Err(AgentError::Other(
                 format!("No agent found for public key: {}", fingerprint).into(),
             ))
@@ -56,39 +59,9 @@ impl Session for MuxAgent {
         log::trace!("incoming: extension({})", request.name);
         match request.name.as_str() {
             "query" => Ok(Some(Extension::new_message(QueryResponse {
-                extensions: ["session-bind@openssh.com"].map(String::from).to_vec(),
+                extensions: [SESSION_BIND].map(String::from).to_vec(),
             })?)),
-            "session-bind@openssh.com" => {
-                let mut session_bind_suceeded = false;
-                for sock_path in &self.socket_paths {
-                    // Try extension on upstream agents; discard any upstream failures from agents
-                    // that don't support the extension (but the default is Failure if there are no
-                    // successful upstream responses)
-                    if let Ok(mut client) = self.connect_upstream_agent(sock_path) {
-                        match client.extension(request.clone()).await {
-                            // Any agent succeeding is an overall success
-                            Ok(v) => {
-                                session_bind_suceeded = true;
-                                if v.is_some() {
-                                    log::warn!("session-bind@openssh.com request succeeded on socket <{}>, but an invalid response was received", sock_path.display());
-                                }
-                            }
-                            // Don't propagate upstream lack of extension support
-                            Err(AgentError::Failure) => continue,
-                            // Report but ignore any unexpected errors
-                            Err(e) => {
-                                log::error!("Unexpected error on socket <{}> when requesting session-bind@openssh.com extension: {}", sock_path.display(), e);
-                                continue;
-                            }
-                        }
-                    }
-                }
-                if session_bind_suceeded {
-                    Ok(None)
-                } else {
-                    Err(AgentError::Failure)
-                }
-            }
+            SESSION_BIND => self.session_bind(request).await,
             _ => Err(AgentError::Failure),
         }
     }
@@ -96,7 +69,7 @@ impl Session for MuxAgent {
 
 #[derive(Clone)]
 pub struct MuxAgent {
-    socket_paths: Vec<PathBuf>,
+    socket_paths: Arc<[PathBuf]>,
     known_keys: KnownPubKeys,
 }
 
@@ -134,77 +107,163 @@ impl MuxAgent {
             }
         };
         let this = Self {
-            socket_paths,
+            socket_paths: socket_paths.into(),
             known_keys: Default::default(),
         };
         agent::listen(listen_sock, this).await
     }
+}
 
-    fn connect_upstream_agent(
-        &self,
-        sock_path: impl AsRef<Path>,
-    ) -> Result<Box<dyn Session>, AgentError> {
-        let sock_path = sock_path.as_ref();
-        let stream = UnixStream::connect(sock_path)?;
-        let client = client::connect(stream.into()).map_err(|e| {
-            AgentError::Other(
-                format!(
-                    "Failed to connect to agent at {}: {}",
-                    sock_path.display(),
-                    e
+/// One client connection to the mux. OpenSSH applies `session-bind@openssh.com` per
+/// connection, so each session owns its upstream connections: the binds it forwards and the
+/// requests that follow them all travel over the same connection to each upstream agent.
+struct MuxSession {
+    agent: MuxAgent,
+    /// At most one connection per upstream socket, opened on first use
+    upstreams: HashMap<PathBuf, Upstream>,
+    /// `session-bind@openssh.com` requests forwarded so far, in order, for replay on reconnect
+    binds: Vec<Extension>,
+}
+
+#[derive(Default)]
+struct Upstream {
+    conn: Option<Box<dyn Session>>,
+    /// Whether this agent accepted each of the session's `binds`, as far as known
+    binds_accepted: Vec<bool>,
+}
+
+impl MuxSession {
+    /// Run `op` on this session's connection to the upstream agent at `sock_path`, opening it
+    /// first if needed. If the connection turns out to be broken, it is reopened once, the
+    /// session's binds are replayed on it, and `op` is retried.
+    async fn call_upstream<T>(
+        &mut self,
+        sock_path: &Path,
+        mut op: impl for<'a> FnMut(&'a mut Box<dyn Session>) -> BoxFuture<'a, Result<T, AgentError>>
+            + Send,
+    ) -> Result<T, AgentError> {
+        let mut retried = false;
+        loop {
+            let upstream = self.upstreams.entry(sock_path.to_path_buf()).or_default();
+            if upstream.conn.is_none() {
+                let mut conn = connect_upstream_agent(sock_path)?;
+                replay_binds(
+                    &mut conn,
+                    &self.binds,
+                    &mut upstream.binds_accepted,
+                    sock_path,
                 )
-                .into(),
-            )
-        })?;
-        log::trace!(
-            "Connected to upstream agent on socket: {}",
-            sock_path.display()
-        );
-        Ok(client)
+                .await?;
+                upstream.conn = Some(conn);
+            }
+            let conn = upstream.conn.as_mut().expect("connection was just opened");
+            match op(conn).await {
+                Err(e) if is_connection_error(&e) => {
+                    upstream.conn = None;
+                    if retried {
+                        return Err(e);
+                    }
+                    log::warn!(
+                        "Lost connection to upstream agent <{}> ({}); reconnecting",
+                        sock_path.display(),
+                        e
+                    );
+                    retried = true;
+                }
+                Err(e) if !is_refusal(&e) => {
+                    // A malformed reply may leave the stream out of sync; reconnect next time
+                    upstream.conn = None;
+                    return Err(e);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn session_bind(&mut self, request: Extension) -> Result<Option<Extension>, AgentError> {
+        let bind_index = self.binds.len();
+        let mut session_bind_succeeded = false;
+        let socket_paths = Arc::clone(&self.agent.socket_paths);
+        for sock_path in socket_paths.iter() {
+            // Try extension on upstream agents; discard any upstream failures from agents
+            // that don't support the extension (but the default is Failure if there are no
+            // successful upstream responses)
+            let accepted = match self
+                .call_upstream(sock_path, |conn| conn.extension(request.clone()))
+                .await
+            {
+                // Any agent succeeding is an overall success
+                Ok(v) => {
+                    session_bind_succeeded = true;
+                    if v.is_some() {
+                        log::warn!("{SESSION_BIND} request succeeded on socket <{}>, but an invalid response was received", sock_path.display());
+                    }
+                    true
+                }
+                // Don't propagate upstream lack of extension support
+                Err(e) if is_refusal(&e) => {
+                    log::debug!(
+                        "Upstream agent <{}> refused {SESSION_BIND}: {}",
+                        sock_path.display(),
+                        e
+                    );
+                    false
+                }
+                // Report but ignore unreachable agents and unexpected errors
+                Err(e) => {
+                    log::error!(
+                        "Unexpected error on socket <{}> when requesting {SESSION_BIND} extension: {}",
+                        sock_path.display(),
+                        e
+                    );
+                    continue;
+                }
+            };
+            let upstream = self.upstreams.entry(sock_path.clone()).or_default();
+            if upstream.binds_accepted.len() == bind_index {
+                upstream.binds_accepted.push(accepted);
+            }
+        }
+        self.binds.push(request);
+
+        if session_bind_succeeded {
+            Ok(None)
+        } else {
+            Err(AgentError::Failure)
+        }
     }
 
     async fn get_agent_sock_for_pubkey(
         &mut self,
         pubkey: &PubKeyData,
     ) -> Result<Option<PathBuf>, AgentError> {
-        // Refresh available identities if the public key isn't found;
-        // hold lock for duration of signing operation
-        let mut known_keys = self.known_keys.clone().lock_owned().await;
-        if !known_keys.contains_key(pubkey) {
-            log::debug!("Key not found, re-requesting keys from upstream agents");
-            let _ = self.refresh_identities(&mut known_keys).await?;
+        // Refresh available identities if the public key isn't found. The lock is only held
+        // to look the key up, never while waiting on an upstream agent.
+        let known = self.agent.known_keys.lock().await.get(pubkey).cloned();
+        if known.is_some() {
+            return Ok(known);
         }
-        let maybe_agent = known_keys.get(pubkey).cloned();
-        Ok(maybe_agent)
+        log::debug!("Key not found, re-requesting keys from upstream agents");
+        self.refresh_identities().await?;
+        Ok(self.agent.known_keys.lock().await.get(pubkey).cloned())
     }
 
-    // Factored out so that the known_keys lock can be held across a total request that includes a
-    // refresh of keys from upstream agents
-    async fn refresh_identities(
-        &mut self,
-        known_keys: &mut OwnedMutexGuard<KnownPubKeysMap>,
-    ) -> Result<Vec<Identity>, AgentError> {
+    async fn refresh_identities(&mut self) -> Result<Vec<Identity>, AgentError> {
         let mut identities = vec![];
-        known_keys.clear();
+        let mut known_keys = KnownPubKeysMap::new();
 
         log::debug!("Refreshing identities");
-        for sock_path in &self.socket_paths {
-            let mut client = match self.connect_upstream_agent(sock_path) {
-                Ok(c) => c,
-                Err(_) => {
-                    log::warn!(
-                        "Ignoring missing upstream agent socket: {}",
-                        sock_path.display()
-                    );
-                    continue;
-                }
-            };
-            let agent_identities = match client.request_identities().await {
+        let socket_paths = Arc::clone(&self.agent.socket_paths);
+        for sock_path in socket_paths.iter() {
+            let agent_identities = match self
+                .call_upstream(sock_path, |conn| conn.request_identities())
+                .await
+            {
                 Ok(ids) => ids,
                 Err(e) => {
-                    // A reachable-but-misbehaving upstream (e.g. one mid-restart, or
-                    // one with a partial agent-protocol implementation) must not take
-                    // down every other agent's keys. Skip it, like a missing socket.
+                    // A missing socket, or a reachable-but-misbehaving upstream (e.g. one
+                    // mid-restart, or one with a partial agent-protocol implementation), must
+                    // not take down every other agent's keys. Skip it.
                     log::warn!(
                         "Ignoring upstream agent that failed to list identities <{}>: {}",
                         sock_path.display(),
@@ -236,8 +295,95 @@ impl MuxAgent {
             }
         }
 
+        // Publish the result; the lock is not held across the upstream requests above
+        *self.agent.known_keys.lock().await = known_keys;
         Ok(identities)
     }
+}
+
+/// The connection to the upstream agent failed, as opposed to the agent answering
+fn is_connection_error(e: &AgentError) -> bool {
+    matches!(e, AgentError::IO(_) | AgentError::Proto(ProtoError::IO(_)))
+}
+
+/// The upstream agent answered with a well-formed refusal (the client library reports an
+/// agent's FAILURE reply as an unexpected response)
+fn is_refusal(e: &AgentError) -> bool {
+    matches!(
+        e,
+        AgentError::Failure
+            | AgentError::ExtensionFailure
+            | AgentError::Proto(ProtoError::UnexpectedResponse)
+    )
+}
+
+/// Replay a session's binds, in order, on a fresh connection to an upstream agent. A bind
+/// that the agent accepted before must be accepted again; otherwise the connection would lack
+/// restrictions the client asked for, so it is not used. A bind whose outcome on this agent
+/// is not known yet is treated like a live one: a refusal means the agent doesn't support it.
+async fn replay_binds(
+    conn: &mut Box<dyn Session>,
+    binds: &[Extension],
+    binds_accepted: &mut Vec<bool>,
+    sock_path: &Path,
+) -> Result<(), AgentError> {
+    for (i, bind) in binds.iter().enumerate() {
+        let accepted = match conn.extension(bind.clone()).await {
+            Ok(_) => true,
+            Err(e) if is_refusal(&e) => false,
+            Err(e) => {
+                return Err(AgentError::Other(
+                    format!(
+                        "Failed to replay {SESSION_BIND} on upstream agent <{}>: {}",
+                        sock_path.display(),
+                        e
+                    )
+                    .into(),
+                ))
+            }
+        };
+        match binds_accepted.get(i) {
+            Some(true) if !accepted => {
+                return Err(AgentError::Other(
+                    format!(
+                        "Upstream agent <{}> refused to replay {SESSION_BIND}; not using an unbound connection",
+                        sock_path.display()
+                    )
+                    .into(),
+                ))
+            }
+            Some(_) => {}
+            None => binds_accepted.push(accepted),
+        }
+    }
+    if !binds.is_empty() {
+        log::debug!(
+            "Replayed {} {SESSION_BIND} request(s) on upstream agent <{}>",
+            binds.len(),
+            sock_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn connect_upstream_agent(sock_path: impl AsRef<Path>) -> Result<Box<dyn Session>, AgentError> {
+    let sock_path = sock_path.as_ref();
+    let stream = UnixStream::connect(sock_path)?;
+    let client = client::connect(stream.into()).map_err(|e| {
+        AgentError::Other(
+            format!(
+                "Failed to connect to agent at {}: {}",
+                sock_path.display(),
+                e
+            )
+            .into(),
+        )
+    })?;
+    log::trace!(
+        "Connected to upstream agent on socket: {}",
+        sock_path.display()
+    );
+    Ok(client)
 }
 
 impl Agent<SelfDeletingUnixListener> for MuxAgent {
@@ -246,7 +392,12 @@ impl Agent<SelfDeletingUnixListener> for MuxAgent {
         &mut self,
         _socket: &<SelfDeletingUnixListener as ListeningSocket>::Stream,
     ) -> impl Session {
-        self.clone()
+        // Upstream connections belong to the session and close when the client disconnects
+        MuxSession {
+            agent: self.clone(),
+            upstreams: HashMap::new(),
+            binds: Vec::new(),
+        }
     }
 }
 

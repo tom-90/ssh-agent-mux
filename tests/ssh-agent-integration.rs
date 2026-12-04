@@ -1,6 +1,18 @@
-use std::{ffi::OsString, io};
+use std::{
+    ffi::OsString,
+    io,
+    time::{Duration, Instant},
+};
 
-use harness::SshAgentInstance;
+use harness::{
+    fake_agent::{self, Event, FakeAgent},
+    SshAgentInstance,
+};
+use ssh_agent_lib::{
+    error::AgentError,
+    proto::{Extension, SignRequest},
+    ssh_key::public::KeyData,
+};
 
 mod harness;
 mod keys;
@@ -194,6 +206,177 @@ fn mux_first_agent_wins_for_duplicate_keys() -> TestResult {
     agent_second.remove(keys::TEST_KEY_ED25519_PUB)?;
     let signature = mux_agent.sign(keys::TEST_KEY_ED25519_PUB, b"first agent wins")?;
     assert!(signature.starts_with("-----BEGIN SSH SIGNATURE-----"));
+
+    Ok(())
+}
+
+fn mux_for(upstream: &FakeAgent) -> io::Result<SshAgentInstance> {
+    SshAgentInstance::new_mux(
+        &format!(
+            r##"agent_sock_paths = ["{}"]"##,
+            upstream.sock_path.display()
+        ),
+        None::<OsString>,
+    )
+}
+
+fn session_bind(details: &[u8]) -> Extension {
+    Extension {
+        name: "session-bind@openssh.com".into(),
+        details: details.to_vec().into(),
+    }
+}
+
+fn sign_request(pubkey: &KeyData, data: &[u8]) -> SignRequest {
+    SignRequest {
+        pubkey: pubkey.clone(),
+        data: data.to_vec(),
+        flags: 0,
+    }
+}
+
+#[tokio::test]
+async fn mux_signs_on_the_session_bound_upstream_connection() -> TestResult {
+    let upstream = FakeAgent::start(keys::TEST_KEY_ED25519_PUB)?;
+    let mux_agent = mux_for(&upstream)?;
+
+    let mut client = fake_agent::connect(&mux_agent.sock_path).await?;
+    assert_eq!(client.extension(session_bind(b"A")).await?, None);
+    let pubkey = client.request_identities().await?.remove(0).pubkey;
+    client.sign(sign_request(&pubkey, b"A")).await?;
+
+    // One upstream connection, reused for every request, carrying the bind before the sign
+    assert_eq!(
+        upstream.connections(),
+        [vec![
+            Event::session_bind(b"A"),
+            Event::RequestIdentities,
+            Event::sign(b"A")
+        ]]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mux_sessions_do_not_share_upstream_connections() -> TestResult {
+    let upstream = FakeAgent::start(keys::TEST_KEY_ED25519_PUB)?;
+    let mux_agent = mux_for(&upstream)?;
+
+    let mut client_a = fake_agent::connect(&mux_agent.sock_path).await?;
+    let mut client_b = fake_agent::connect(&mux_agent.sock_path).await?;
+    client_a.extension(session_bind(b"A")).await?;
+    client_b.extension(session_bind(b"B")).await?;
+    let pubkey = client_a.request_identities().await?.remove(0).pubkey;
+    client_b.request_identities().await?;
+    client_a.sign(sign_request(&pubkey, b"A")).await?;
+    client_b.sign(sign_request(&pubkey, b"B")).await?;
+
+    assert_eq!(
+        upstream.connections(),
+        [
+            vec![
+                Event::session_bind(b"A"),
+                Event::RequestIdentities,
+                Event::sign(b"A")
+            ],
+            vec![
+                Event::session_bind(b"B"),
+                Event::RequestIdentities,
+                Event::sign(b"B")
+            ],
+        ]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mux_replays_session_bind_after_upstream_reconnect() -> TestResult {
+    let mut upstream = FakeAgent::start(keys::TEST_KEY_ED25519_PUB)?;
+    let mux_agent = mux_for(&upstream)?;
+
+    let mut client = fake_agent::connect(&mux_agent.sock_path).await?;
+    client.extension(session_bind(b"A")).await?;
+    let pubkey = client.request_identities().await?.remove(0).pubkey;
+
+    upstream.restart(false)?;
+    client.sign(sign_request(&pubkey, b"A")).await?;
+
+    assert_eq!(
+        upstream.connections(),
+        [
+            vec![Event::session_bind(b"A"), Event::RequestIdentities],
+            vec![Event::session_bind(b"A"), Event::sign(b"A")],
+        ]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mux_does_not_sign_when_session_bind_replay_fails() -> TestResult {
+    let mut upstream = FakeAgent::start(keys::TEST_KEY_ED25519_PUB)?;
+    let mux_agent = mux_for(&upstream)?;
+
+    let mut client = fake_agent::connect(&mux_agent.sock_path).await?;
+    client.extension(session_bind(b"A")).await?;
+    let pubkey = client.request_identities().await?.remove(0).pubkey;
+
+    // The restarted upstream refuses the replayed bind, so the sign must not be sent
+    upstream.restart(true)?;
+    assert!(client.sign(sign_request(&pubkey, b"A")).await.is_err());
+
+    assert_eq!(
+        upstream.connections(),
+        [
+            vec![Event::session_bind(b"A"), Event::RequestIdentities],
+            vec![Event::session_bind(b"A")],
+        ]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mux_slow_upstream_sign_does_not_stall_other_sessions() -> TestResult {
+    let upstream = FakeAgent::start(keys::TEST_KEY_ED25519_PUB)?;
+    let mux_agent = mux_for(&upstream)?;
+
+    let mut client_a = fake_agent::connect(&mux_agent.sock_path).await?;
+    let mut client_b = fake_agent::connect(&mux_agent.sock_path).await?;
+    let pubkey = client_a.request_identities().await?.remove(0).pubkey;
+
+    // Session A's sign waits upstream, like a user prompt that hasn't been answered yet
+    let blocked_sign = tokio::spawn({
+        let pubkey = pubkey.clone();
+        async move { client_a.sign(sign_request(&pubkey, b"block A")).await }
+    });
+    let started = Instant::now();
+    while !upstream
+        .connections()
+        .iter()
+        .flatten()
+        .any(|e| *e == Event::sign(b"block A"))
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "sign never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Meanwhile, session B can still refresh identities and sign
+    tokio::time::timeout(Duration::from_secs(2), async {
+        client_b.request_identities().await?;
+        client_b.sign(sign_request(&pubkey, b"B")).await?;
+        Ok::<_, AgentError>(())
+    })
+    .await??;
+    assert!(!blocked_sign.is_finished());
+
+    upstream.release_sign();
+    blocked_sign.await??;
 
     Ok(())
 }
