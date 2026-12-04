@@ -36,6 +36,14 @@ fn map_binary_notfound_error(binary_name: &str, err: io::Error) -> io::Error {
     }
 }
 
+fn write_pubkey_file(public_key: &str) -> io::Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::Builder::new()
+        .suffix(".pub")
+        .tempfile_in(env!("CARGO_TARGET_TMPDIR"))?;
+    writeln!(file, "{public_key}")?;
+    Ok(file)
+}
+
 impl SshAgentInstance {
     pub fn new<I, A>(agent_type: SshAgentType, args: I) -> io::Result<Self>
     where
@@ -115,6 +123,41 @@ impl SshAgentInstance {
             .map_err(|e| map_binary_notfound_error("ssh-add", e))?;
 
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn remove(&self, public_key: &str) -> io::Result<()> {
+        let pubkey_file = write_pubkey_file(public_key)?;
+        cmd!("ssh-add", "-q", "-d", pubkey_file.path())
+            .env("SSH_AUTH_SOCK", &self.sock_path)
+            .run()
+            .map_err(|e| map_binary_notfound_error("ssh-add", e))?;
+
+        Ok(())
+    }
+
+    /// Sign `data` through this agent with the key matching `public_key`, returning the
+    /// armored SSHSIG signature
+    #[allow(dead_code)]
+    pub fn sign(&self, public_key: &str, data: &[u8]) -> io::Result<String> {
+        let pubkey_file = write_pubkey_file(public_key)?;
+        let output = cmd!(
+            "ssh-keygen",
+            "-q",
+            "-Y",
+            "sign",
+            "-n",
+            "test",
+            "-f",
+            pubkey_file.path()
+        )
+        .env("SSH_AUTH_SOCK", &self.sock_path)
+        .stdin_bytes(data)
+        .stdout_capture()
+        .run()
+        .map_err(|e| map_binary_notfound_error("ssh-keygen", e))?;
+
+        String::from_utf8(output.stdout).map_err(io::Error::other)
     }
 
     pub fn list(&self) -> io::Result<Vec<String>> {

@@ -165,3 +165,35 @@ fn mux_refuses_to_replace_non_socket_listen_path() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn mux_first_agent_wins_for_duplicate_keys() -> TestResult {
+    let agent_first = SshAgentInstance::new_openssh()?;
+    agent_first.add(keys::TEST_KEY_ED25519)?;
+    let agent_second = SshAgentInstance::new_openssh()?;
+    agent_second.add(keys::TEST_KEY_ED25519)?;
+    agent_second.add(keys::TEST_KEY_ECDSA)?;
+
+    let mux_agent = SshAgentInstance::new_mux(
+        &format!(
+            r##"agent_sock_paths = ["{}", "{}"]"##,
+            agent_first.sock_path.display(),
+            agent_second.sock_path.display()
+        ),
+        None::<OsString>,
+    )?;
+
+    // The shared key is listed once, before the second agent's own key
+    let keys_in_agent = mux_agent.list()?;
+    assert_eq!(
+        keys_in_agent,
+        [keys::TEST_KEY_ED25519_PUB, keys::TEST_KEY_ECDSA_PUB]
+    );
+
+    // Signing must use the first agent: it still works with the key gone from the second
+    agent_second.remove(keys::TEST_KEY_ED25519_PUB)?;
+    let signature = mux_agent.sign(keys::TEST_KEY_ED25519_PUB, b"first agent wins")?;
+    assert!(signature.starts_with("-----BEGIN SSH SIGNATURE-----"));
+
+    Ok(())
+}

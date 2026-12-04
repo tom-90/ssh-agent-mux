@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     os::unix::{fs::FileTypeExt, net::UnixStream},
     path::{Path, PathBuf},
     sync::Arc,
@@ -213,17 +213,27 @@ impl MuxAgent {
                     continue;
                 }
             };
-            {
-                for id in &agent_identities {
-                    known_keys.insert(id.pubkey.clone(), sock_path.clone());
-                }
-            }
             log::trace!(
                 "Got {} identities from {}",
                 agent_identities.len(),
                 sock_path.display()
             );
-            identities.extend(agent_identities);
+            // The first agent in configured order that offers a key owns it; a later agent
+            // offering the same key is neither listed again nor used for signing
+            for id in agent_identities {
+                match known_keys.entry(id.pubkey.clone()) {
+                    Entry::Occupied(owner) => log::debug!(
+                        "Ignoring duplicate key {} from <{}>; already provided by <{}>",
+                        id.pubkey.fingerprint(Default::default()),
+                        sock_path.display(),
+                        owner.get().display()
+                    ),
+                    Entry::Vacant(slot) => {
+                        slot.insert(sock_path.clone());
+                        identities.push(id);
+                    }
+                }
+            }
         }
 
         Ok(identities)
